@@ -7,7 +7,7 @@ struct rgba8 {
     u8 r, g, b, a;
 };
 
-extern "C" __global__ void test_texture(rgba8* pixels, int2 res) {
+extern "C" __global__ void test_texture(rgba8* pixels, hipTextureObject_t texture, int2 res) {
     const u32 index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= res.x * res.y) {
         return;
@@ -15,11 +15,12 @@ extern "C" __global__ void test_texture(rgba8* pixels, int2 res) {
 
     const u32 y = index / res.x;
     const u32 x = index % res.x;
+    const uchar4 texel = tex2D<uchar4>(texture, static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f);
 
     pixels[index] = {
-        static_cast<u8>((255u * x) / res.x),
-        static_cast<u8>((255u * y) / res.y),
-        0u,
-        255u
+        texel.x,
+        texel.y,
+        texel.z,
+        texel.w
     };
 }
