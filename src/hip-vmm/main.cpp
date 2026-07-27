@@ -11,15 +11,15 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 
-#define HIP_CHECK(expr)                                                     \
-    do {                                                                    \
-        hipError_t err = (expr);                                            \
-        if (err != hipSuccess) {                                            \
-            std::cerr << "HIP error: " << hipGetErrorString(err)            \
-                      << " at " << __FILE__ << ":" << __LINE__ << "\n";     \
-            std::exit(1);                                                   \
-        }                                                                   \
-    } while (0)
+static void HipCheck(hipError_t err, const char* file, const int line)
+{
+    if (err != hipSuccess) {
+        std::cerr << "HIP error: " << hipGetErrorString(err) << " at " << file << ":" << line << "\n";
+        std::exit(1);
+    }
+}
+
+#define HIP_CHECK(expr) HipCheck(expr, __FILE__, __LINE__)
 
 constexpr std::size_t imageW = 1920;
 constexpr std::size_t imageH = 1080;
@@ -240,7 +240,6 @@ static void test_texture_vmm(const Device& device, const std::filesystem::path& 
     hipMemGenericAllocationHandle_t allocationHandle = nullptr;
     HIP_CHECK(hipMemCreate(&allocationHandle, alignedBytes, &allocProp, 0));
     HIP_CHECK(hipMemMap(reservedPtr, alignedBytes, 0, allocationHandle, 0));
-
     hipMemAccessDesc accessDesc{};
     accessDesc.location.type = hipMemLocationTypeDevice;
     accessDesc.location.id = device.deviceId;
@@ -318,11 +317,6 @@ static void test_texture_vmm_late_map(const Device& device, const std::filesyste
 
     void* reservedPtr = nullptr;
     HIP_CHECK(hipMemAddressReserve(&reservedPtr, alignedBytes, granularity, nullptr, 0));
-    hipMemAccessDesc accessDesc{};
-    accessDesc.location.type = hipMemLocationTypeDevice;
-    accessDesc.location.id = device.deviceId;
-    accessDesc.flags = hipMemAccessFlagsProtReadWrite;
-    HIP_CHECK(hipMemSetAccess(reservedPtr, alignedBytes, &accessDesc, 1));
 
     hipChannelFormatDesc channelDesc = hipCreateChannelDesc<uchar4>();
     hipResourceDesc resDesc{};
@@ -348,6 +342,11 @@ static void test_texture_vmm_late_map(const Device& device, const std::filesyste
     hipMemGenericAllocationHandle_t allocationHandle = nullptr;
     HIP_CHECK(hipMemCreate(&allocationHandle, alignedBytes, &allocProp, 0));
     HIP_CHECK(hipMemMap(reservedPtr, alignedBytes, 0, allocationHandle, 0));
+    hipMemAccessDesc accessDesc{};
+    accessDesc.location.type = hipMemLocationTypeDevice;
+    accessDesc.location.id = device.deviceId;
+    accessDesc.flags = hipMemAccessFlagsProtReadWrite;
+    HIP_CHECK(hipMemSetAccess(reservedPtr, alignedBytes, &accessDesc, 1));
 
     const std::size_t tilesPerRow = imageW / tileW;
 
@@ -400,11 +399,6 @@ static void test_texture_vmm_late_map2(const Device& device, const std::filesyst
 
     void* reservedPtr = nullptr;
     HIP_CHECK(hipMemAddressReserve(&reservedPtr, alignedBytes, granularity, nullptr, 0));
-    hipMemAccessDesc accessDesc{};
-    accessDesc.location.type = hipMemLocationTypeDevice;
-    accessDesc.location.id = device.deviceId;
-    accessDesc.flags = hipMemAccessFlagsProtReadWrite;
-    HIP_CHECK(hipMemSetAccess(reservedPtr, alignedBytes, &accessDesc, 1));
 
     hipMemGenericAllocationHandle_t _allocationHandle = nullptr;
     HIP_CHECK(hipMemCreate(&_allocationHandle, alignedBytes, &allocProp, 0));
@@ -434,6 +428,11 @@ static void test_texture_vmm_late_map2(const Device& device, const std::filesyst
     hipMemGenericAllocationHandle_t allocationHandle = nullptr;
     HIP_CHECK(hipMemCreate(&allocationHandle, alignedBytes, &allocProp, 0));
     HIP_CHECK(hipMemMap(reservedPtr, alignedBytes, 0, allocationHandle, 0));
+    hipMemAccessDesc accessDesc{};
+    accessDesc.location.type = hipMemLocationTypeDevice;
+    accessDesc.location.id = device.deviceId;
+    accessDesc.flags = hipMemAccessFlagsProtReadWrite;
+    HIP_CHECK(hipMemSetAccess(reservedPtr, alignedBytes, &accessDesc, 1));
 
     const std::size_t tilesPerRow = imageW / tileW;
 
@@ -487,11 +486,6 @@ static void test_texture_vmm_late_map3(const Device& device, const std::filesyst
 
     void* reservedPtr = nullptr;
     HIP_CHECK(hipMemAddressReserve(&reservedPtr, alignedBytes, granularity, nullptr, 0));
-    hipMemAccessDesc accessDesc{};
-    accessDesc.location.type = hipMemLocationTypeDevice;
-    accessDesc.location.id = device.deviceId;
-    accessDesc.flags = hipMemAccessFlagsProtReadWrite;
-    HIP_CHECK(hipMemSetAccess(reservedPtr, granularity, &accessDesc, 1));
 
     hipMemGenericAllocationHandle_t _allocationHandle = nullptr;
     HIP_CHECK(hipMemCreate(&_allocationHandle, alignedBytes, &allocProp, 0));
@@ -521,6 +515,11 @@ static void test_texture_vmm_late_map3(const Device& device, const std::filesyst
     hipMemGenericAllocationHandle_t allocationHandle = nullptr;
     HIP_CHECK(hipMemCreate(&allocationHandle, alignedBytes, &allocProp, 0));
     HIP_CHECK(hipMemMap(reservedPtr, alignedBytes, 0, allocationHandle, 0));
+    hipMemAccessDesc accessDesc{};
+    accessDesc.location.type = hipMemLocationTypeDevice;
+    accessDesc.location.id = device.deviceId;
+    accessDesc.flags = hipMemAccessFlagsProtReadWrite;
+    HIP_CHECK(hipMemSetAccess(reservedPtr, alignedBytes, &accessDesc, 1));
 
     const std::size_t tilesPerRow = imageW / tileW;
 
@@ -555,7 +554,7 @@ int main()
     test_texture(std::filesystem::current_path() / "test1.png");
     test_texture_vmm(device, std::filesystem::current_path() / "test2.png");
     test_texture_vmm_late_map(device, std::filesystem::current_path() / "test3.png");
-    test_texture_vmm_late_map2(device, std::filesystem::current_path() / "test4.png");    
+    test_texture_vmm_late_map2(device, std::filesystem::current_path() / "test4.png");
     test_texture_vmm_late_map3(device, std::filesystem::current_path() / "test5.png");
     return 0;
 }
