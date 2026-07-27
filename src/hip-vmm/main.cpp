@@ -462,12 +462,100 @@ static void test_texture_vmm_late_map2(const Device& device, const std::filesyst
     HIP_CHECK(hipMemAddressFree(reservedPtr, alignedBytes));
 }
 
+static void test_texture_vmm_late_map3(const Device& device, const std::filesystem::path& output_png)
+{
+    if (!device.virtualMemoryManagementSupported) {
+        std::cerr << "test_texture_vmm_late_map skipped: virtual memory management is not supported on this device\n";
+        return;
+    }
+
+    hipMemAllocationProp allocProp{};
+    allocProp.type = hipMemAllocationTypePinned;
+    allocProp.requestedHandleType = hipMemHandleTypeNone;
+    allocProp.location.type = hipMemLocationTypeDevice;
+    allocProp.location.id = device.deviceId;
+
+    std::size_t granularity = 0;
+    HIP_CHECK(hipMemGetAllocationGranularity(
+        &granularity,
+        &allocProp,
+        hipMemAllocationGranularityMinimum));
+
+    const std::size_t pitchBytes = device.getAlignedTexturePitchBytes(imageW * sizeof(uchar4));
+    const std::size_t imageBytes = pitchBytes * imageH;
+    const std::size_t alignedBytes = alignUp(imageBytes, granularity);
+
+    void* reservedPtr = nullptr;
+    HIP_CHECK(hipMemAddressReserve(&reservedPtr, alignedBytes, granularity, nullptr, 0));
+    hipMemAccessDesc accessDesc{};
+    accessDesc.location.type = hipMemLocationTypeDevice;
+    accessDesc.location.id = device.deviceId;
+    accessDesc.flags = hipMemAccessFlagsProtReadWrite;
+    HIP_CHECK(hipMemSetAccess(reservedPtr, granularity, &accessDesc, 1));
+
+    hipMemGenericAllocationHandle_t _allocationHandle = nullptr;
+    HIP_CHECK(hipMemCreate(&_allocationHandle, alignedBytes, &allocProp, 0));
+    HIP_CHECK(hipMemMap(reservedPtr, alignedBytes, 0, _allocationHandle, 0));
+
+    hipChannelFormatDesc channelDesc = hipCreateChannelDesc<uchar4>();
+    hipResourceDesc resDesc{};
+    std::memset(&resDesc, 0, sizeof(resDesc));
+    resDesc.resType = hipResourceTypePitch2D;
+    resDesc.res.pitch2D.devPtr = reservedPtr;
+    resDesc.res.pitch2D.desc = channelDesc;
+    resDesc.res.pitch2D.width = imageW;
+    resDesc.res.pitch2D.height = imageH;
+    resDesc.res.pitch2D.pitchInBytes = pitchBytes;
+
+    hipTextureDesc texDesc{};
+    std::memset(&texDesc, 0, sizeof(texDesc));
+    texDesc.addressMode[0] = hipAddressModeClamp;
+    texDesc.addressMode[1] = hipAddressModeClamp;
+    texDesc.filterMode = hipFilterModePoint;
+    texDesc.readMode = hipReadModeElementType;
+    texDesc.normalizedCoords = 0;
+
+    hipTextureObject_t texObj = nullptr;
+    HIP_CHECK(hipCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr));
+
+    hipMemGenericAllocationHandle_t allocationHandle = nullptr;
+    HIP_CHECK(hipMemCreate(&allocationHandle, alignedBytes, &allocProp, 0));
+    HIP_CHECK(hipMemMap(reservedPtr, alignedBytes, 0, allocationHandle, 0));
+
+    const std::size_t tilesPerRow = imageW / tileW;
+
+    for (std::size_t tileY = 0; tileY < imageH; tileY += tileH) {
+        for (std::size_t tileX = 0; tileX < imageW; tileX += tileW) {
+            const std::size_t tileIndex = (tileY / tileH) * tilesPerRow + (tileX / tileW);
+            const std::vector<std::uint8_t> tilePixels = makeTilePixels(tileW, tileH, tileIndex);
+
+            HIP_CHECK(hipMemcpy2D(
+                static_cast<char*>(reservedPtr) + tileY * pitchBytes + tileX * sizeof(uchar4),
+                pitchBytes,
+                tilePixels.data(),
+                tileW * sizeof(uchar4),
+                tileW * sizeof(uchar4),
+                tileH,
+                hipMemcpyHostToDevice));
+        }
+    }
+
+    renderTextureToPng(texObj, imageW, imageH, output_png);
+
+    HIP_CHECK(hipDestroyTextureObject(texObj));
+    HIP_CHECK(hipMemUnmap(reservedPtr, alignedBytes));
+    HIP_CHECK(hipMemRelease(_allocationHandle));
+    HIP_CHECK(hipMemRelease(allocationHandle));
+    HIP_CHECK(hipMemAddressFree(reservedPtr, alignedBytes));
+}
+
 int main()
 {
     Device device(0);
     test_texture(std::filesystem::current_path() / "test1.png");
     test_texture_vmm(device, std::filesystem::current_path() / "test2.png");
     test_texture_vmm_late_map(device, std::filesystem::current_path() / "test3.png");
-    test_texture_vmm_late_map2(device, std::filesystem::current_path() / "test4.png");
+    test_texture_vmm_late_map2(device, std::filesystem::current_path() / "test4.png");    
+    test_texture_vmm_late_map3(device, std::filesystem::current_path() / "test5.png");
     return 0;
 }
