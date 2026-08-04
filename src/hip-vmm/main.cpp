@@ -197,8 +197,7 @@ void VmmPageSystem::unmap(uint32_t pageId)
 void test()
 {
 	namespace fs = std::filesystem;
-	const fs::path inputPath{ R"(C:\my_space\code\hip-vmm\build\debug\vs\src\hip-vmm\ref.png)" };
-	//const fs::path inputPath{ R"(C:\my_space\pictures\kakashi.png)" };
+	const fs::path inputPath = fs::path(HIP_VMM_REPOSITORY_ROOT) / "images/ref.png";
 	const fs::path outputPath{ "output.png" };
 	if (!fs::exists(inputPath))
 	{
@@ -240,8 +239,8 @@ void test()
 	HIP_CHECK(hipMemcpy(page.ptr, imageSource.data.data(), page.sizeInBytes(), hipMemcpyHostToDevice));
 
 	{
-		// this code breaks the logic
-		// hipMalloc returns the same address as reserved virtual addresses
+		// try to run with this block and wihout
+		// hipMemset corrupts page memory somehow
 		void* randomBuffer = nullptr;
 		HIP_CHECK(hipMalloc(&randomBuffer, 1024));
 		HIP_CHECK(hipMemset(randomBuffer, 0, 1024));

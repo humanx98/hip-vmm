@@ -46,5 +46,6 @@ set(SOURCES
 
 add_executable(hip-vmm ${HEADERS} ${SOURCES})
 target_include_directories(hip-vmm PRIVATE ${stb_SOURCE_DIR})
+target_compile_definitions(hip-vmm PRIVATE HIP_VMM_REPOSITORY_ROOT="${PROJECT_SOURCE_DIR}")
 target_link_libraries(hip-vmm hip::host)
 add_dependencies(hip-vmm hip-device hip-vmm-copy)
