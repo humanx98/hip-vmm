@@ -1,4 +1,5 @@
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
@@ -8,553 +9,255 @@
 #include <vector>
 #include <print>
 
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 
-static void HipCheck(hipError_t err, const char* file, const int line)
+inline static void hipCheck(hipError_t err, bool exitIfError, const char* file, const int line)
 {
-    if (err != hipSuccess) {
-        std::cerr << "HIP error: " << hipGetErrorString(err) << " at " << file << ":" << line << "\n";
-        std::exit(1);
-    }
+	if (err != hipSuccess) {
+		std::cerr << "HIP error: " << hipGetErrorString(err) << " at " << file << ":" << line << "\n";
+		if (exitIfError)
+		{
+			std::exit(1);
+		}
+	}
 }
 
-#define HIP_CHECK(expr) HipCheck(expr, __FILE__, __LINE__)
+#define HIP_CHECK(expr) hipCheck(expr, true, __FILE__, __LINE__)
+#define HIP_WARN(expr) hipCheck(expr, false, __FILE__, __LINE__)
 
-constexpr std::size_t imageW = 1920;
-constexpr std::size_t imageH = 1080;
-constexpr std::size_t tileW = imageW / 5;
-constexpr std::size_t tileH = imageH / 5;
-constexpr std::size_t channels = 4;
-
-static std::size_t alignUp(std::size_t value, std::size_t alignment) { return ((value + alignment - 1) / alignment) * alignment; }
-
-static bool vmmSupported(int device)
+class NonCopyble
 {
-    int supprted = 0;
-    HIP_CHECK(hipDeviceGetAttribute(&supprted, hipDeviceAttributeVirtualMemoryManagementSupported, device));
-    return supprted != 0;
-}
+	NonCopyble(const NonCopyble&) = delete;
+	NonCopyble& operator=(const NonCopyble&) = delete;
 
-static std::filesystem::path getDeviceModulePath() { return "main.hipfb"; }
-
-class Device {
-public:
-    int deviceId = -1;
-    int texturePitchAlignment = -1;
-    bool virtualMemoryManagementSupported = 0;
-    bool sparseHipArraySupported = 0;
-
-    explicit Device(int id) : deviceId(id)
-    {
-        hipDeviceProp_t prop{};
-        HIP_CHECK(hipGetDeviceProperties(&prop, deviceId));
-        sparseHipArraySupported = prop.sparseHipArraySupported;
-
-        int vmmSupported = 0;
-        HIP_CHECK(hipDeviceGetAttribute(&vmmSupported, hipDeviceAttributeVirtualMemoryManagementSupported, deviceId));
-        virtualMemoryManagementSupported = vmmSupported != 0;
-
-        HIP_CHECK(hipDeviceGetAttribute(&texturePitchAlignment, hipDeviceAttributeTexturePitchAlignment, deviceId));
-
-        std::println("GPU name: {}", prop.name);
-        std::println("GPU arch: {}", prop.gcnArchName);
-        std::println("VMM support: {}", virtualMemoryManagementSupported);
-        std::println("Sparse Array support: {}", sparseHipArraySupported);
-        std::println("Texture Pitch Alignment: {}", texturePitchAlignment);
-    }
-
-    std::size_t getAlignedTexturePitchBytes(std::size_t widthBytes) const
-    {
-        if (texturePitchAlignment <= 0) {
-            return widthBytes;
-        }
-
-        return alignUp(widthBytes, static_cast<std::size_t>(texturePitchAlignment));
-    }
-
-    Device(const Device&) = delete;
-    Device& operator=(const Device&) = delete;
+protected:
+	NonCopyble() = default;
 };
 
-static void writePng(const std::filesystem::path& outputPath, const std::vector<uchar4>& hostPixels, std::size_t imageW, std::size_t imageH)
+template <typename T>
+struct DeviceSpan
 {
-    const int writeOk = stbi_write_png(
-        outputPath.string().c_str(),
-        static_cast<int>(imageW),
-        static_cast<int>(imageH),
-        4,
-        hostPixels.data(),
-        static_cast<int>(imageW * sizeof(uchar4)));
-    if (writeOk == 0) {
-        std::cerr << "Failed to write PNG: " << outputPath << "\n";
-        std::exit(1);
-    }
+	T* ptr = nullptr;
+	size_t len = 0;
+
+	DeviceSpan() = default;
+
+	explicit DeviceSpan(T* ptr_, size_t len_)
+		: ptr(ptr_)
+		, len(len_)
+	{}
+
+	size_t sizeInBytes() const { return len * sizeof(T); }
+};
+
+struct ImageSource : NonCopyble
+{
+	std::vector<uint8_t> data;
+	uint32_t             width = 0;
+	uint32_t             height = 0;
+	uint32_t			 channels = 0;
+};
+
+constexpr uint32_t INVALID_PAGE = ~0;
+
+struct VmmPhysicalPage
+{
+	hipMemGenericAllocationHandle_t handle = nullptr;
+	uint32_t                        virtualPageId = INVALID_PAGE;
+};
+
+class VmmPageSystem : NonCopyble
+{
+public:
+	explicit VmmPageSystem(uint32_t maxVirtualPages, uint32_t maxPhysicalPages);
+	~VmmPageSystem();
+	void                map(uint32_t pageId);
+	void                unmap(uint32_t pageId);
+	bool                mapped(uint32_t pageId) const { return virtualIdToPhysicalId_.at(pageId) != INVALID_PAGE; }
+	DeviceSpan<uint8_t> page(uint32_t pageId) const
+	{
+		return DeviceSpan<uint8_t>(virtualAddressSpace_.ptr + pageId * pageBytes_, pageBytes_);
+	}
+	DeviceSpan<uint8_t> virtualAddressSpace() const { return virtualAddressSpace_; }
+	size_t              granularity() const { return granularity_; }
+	size_t              pageBytes() const { return pageBytes_; }
+
+private:
+	uint32_t                     maxVirtualPages_ = 0;
+	uint32_t                     maxPhysicalPages_ = 0;
+	int                          device_ = 0;
+	size_t                       granularity_ = 0;
+	size_t                       pageBytes_ = 0;
+	hipMemAllocationProp         allocationProp_{};
+	std::vector<uint32_t>        virtualIdToPhysicalId_{};
+	std::vector<VmmPhysicalPage> physicalPages_{};
+	std::vector<uint32_t>        freePhysicalPages_{};
+	DeviceSpan<uint8_t>          virtualAddressSpace_{};
+};
+
+VmmPageSystem::VmmPageSystem(uint32_t maxVirtualPages, uint32_t maxPhysicalPages)
+	: maxVirtualPages_(maxVirtualPages)
+	, maxPhysicalPages_(maxPhysicalPages)
+{
+	HIP_CHECK(hipGetDevice(&device_));
+	hipDeviceProp_t prop{};
+	HIP_CHECK(hipGetDeviceProperties(&prop, device_));
+	std::println("GPU name: {}", prop.name);
+	std::println("GPU arch: {}", prop.gcnArchName);
+
+	int vmmSupported = 0;
+	HIP_CHECK(hipDeviceGetAttribute(&vmmSupported, hipDeviceAttributeVirtualMemoryManagementSupported, device_));
+	if (vmmSupported == 0)
+		throw std::runtime_error("The active HIP device does not support virtual memory management");
+
+	allocationProp_.type = hipMemAllocationTypePinned;
+	allocationProp_.location.type = hipMemLocationTypeDevice;
+	allocationProp_.location.id = device_;
+	HIP_CHECK(hipMemGetAllocationGranularity(&granularity_, &allocationProp_, hipMemAllocationGranularityMinimum));
+	if (granularity_ == 0)
+		throw std::runtime_error("hipMemAllocationGranularityMinimum is zero");
+
+	pageBytes_ = granularity_;
+	virtualAddressSpace_.len = maxVirtualPages_ * pageBytes_;
+	HIP_CHECK(hipMemAddressReserve(reinterpret_cast<void**>(&virtualAddressSpace_.ptr), virtualAddressSpace_.len,
+		granularity_, nullptr, 0));
+
+	virtualIdToPhysicalId_.assign(maxVirtualPages_, INVALID_PAGE);
 }
 
-static std::vector<std::uint8_t> makeTilePixels(
-    std::size_t tileW,
-    std::size_t tileH,
-    std::size_t tileIndex)
+VmmPageSystem::~VmmPageSystem()
 {
-    constexpr std::size_t channels = 4;
-    std::mt19937 rng(static_cast<std::mt19937::result_type>(tileIndex));
-    std::uniform_int_distribution<int> colorDist(0, 255);
-    const std::uint8_t r = static_cast<std::uint8_t>(colorDist(rng));
-    const std::uint8_t g = static_cast<std::uint8_t>(colorDist(rng));
-    const std::uint8_t b = static_cast<std::uint8_t>(colorDist(rng));
+	for (VmmPhysicalPage& physicalPage : physicalPages_)
+	{
+		if (physicalPage.virtualPageId != INVALID_PAGE)
+		{
+			DeviceSpan<uint8_t> virtualPage = page(physicalPage.virtualPageId);
+			HIP_WARN(hipMemUnmap(virtualPage.ptr, virtualPage.len));
+		}
 
-    std::vector<std::uint8_t> tilePixels(tileW * tileH * channels);
-    for (std::size_t i = 0; i < tileW * tileH; ++i) {
-        tilePixels[i * channels + 0] = r;
-        tilePixels[i * channels + 1] = g;
-        tilePixels[i * channels + 2] = b;
-        tilePixels[i * channels + 3] = 255;
-    }
+		HIP_WARN(hipMemRelease(physicalPage.handle));
+	}
 
-    return tilePixels;
+	if (virtualAddressSpace_.ptr)
+		HIP_WARN(hipMemAddressFree(virtualAddressSpace_.ptr, virtualAddressSpace_.len));
 }
 
-static void renderTextureToPng(hipTextureObject_t texObj, std::size_t imageW, std::size_t imageH, const std::filesystem::path& outputPath)
+void VmmPageSystem::map(uint32_t pageId)
 {
-    hipModule_t module = nullptr;
-    hipFunction_t kernel = nullptr;
-    uchar4* devicePixels = nullptr;
+	if (mapped(pageId))
+		return;
 
-    HIP_CHECK(hipModuleLoad(&module, getDeviceModulePath().string().c_str()));
-    HIP_CHECK(hipModuleGetFunction(&kernel, module, "test_texture"));
+	uint32_t physicalPageId = INVALID_PAGE;
+	if (freePhysicalPages_.empty())
+	{
+		if (physicalPages_.size() >= maxPhysicalPages_)
+			throw std::runtime_error("Maximum demand physical page count exceeded");
 
-    const std::size_t pixelCount = imageW * imageH;
-    std::vector<uchar4> hostPixels(pixelCount);
-    HIP_CHECK(hipMalloc(&devicePixels, pixelCount * sizeof(uchar4)));
+		physicalPageId = static_cast<uint32_t>(physicalPages_.size());
+		hipMemGenericAllocationHandle_t handle = nullptr;
+		HIP_CHECK(hipMemCreate(&handle, pageBytes_, &allocationProp_, 0));
+		physicalPages_.push_back(VmmPhysicalPage{ handle, INVALID_PAGE });
+	}
+	else
+	{
+		physicalPageId = freePhysicalPages_.back();
+		freePhysicalPages_.pop_back();
+	}
 
-    int2 res = make_int2(static_cast<int>(imageW), static_cast<int>(imageH));
-    void* kernelArgs[] = { &devicePixels, &texObj, &res };
+	VmmPhysicalPage& physicalPage = physicalPages_.at(physicalPageId);
+	DeviceSpan<uint8_t> virtualPage = page(pageId);
+	HIP_CHECK(hipMemMap(virtualPage.ptr, virtualPage.len, 0, physicalPage.handle, 0));
 
-    constexpr std::uint32_t blockSize = 1024;
-    const std::uint32_t gridSize = static_cast<std::uint32_t>((pixelCount + blockSize - 1) / blockSize);
+	hipMemAccessDesc access{};
+	access.location.type = hipMemLocationTypeDevice;
+	access.location.id = device_;
+	access.flags = hipMemAccessFlagsProtReadWrite;
+	HIP_CHECK(hipMemSetAccess(virtualPage.ptr, virtualPage.len, &access, 1));
 
-    HIP_CHECK(hipModuleLaunchKernel(
-        kernel,
-        gridSize, 1, 1,
-        blockSize, 1, 1,
-        0,
-        nullptr,
-        kernelArgs,
-        nullptr));
-    HIP_CHECK(hipDeviceSynchronize());
-
-    HIP_CHECK(hipMemcpy(
-        hostPixels.data(),
-        devicePixels,
-        hostPixels.size() * sizeof(uchar4),
-        hipMemcpyDeviceToHost));
-
-    writePng(outputPath, hostPixels, imageW, imageH);
-
-    std::println("Test saved: {}", outputPath.string());
-
-    HIP_CHECK(hipFree(devicePixels));
-    HIP_CHECK(hipModuleUnload(module));
+	virtualIdToPhysicalId_.at(pageId) = physicalPageId;
+	physicalPage.virtualPageId = pageId;
 }
 
-static void test_texture(const std::filesystem::path& output_png)
+void VmmPageSystem::unmap(uint32_t pageId)
 {
-    hipChannelFormatDesc channelDesc = hipCreateChannelDesc<uchar4>();
+	if (!mapped(pageId))
+		return;
 
-    hipArray_t array = nullptr;
-    hipTextureObject_t texObj = nullptr;
-
-    HIP_CHECK(hipMallocArray(&array, &channelDesc, imageW, imageH, 0));
-
-    hipResourceDesc resDesc{};
-    std::memset(&resDesc, 0, sizeof(resDesc));
-    resDesc.resType = hipResourceTypeArray;
-    resDesc.res.array.array = array;
-
-    hipTextureDesc texDesc{};
-    std::memset(&texDesc, 0, sizeof(texDesc));
-    texDesc.addressMode[0] = hipAddressModeClamp;
-    texDesc.addressMode[1] = hipAddressModeClamp;
-    texDesc.filterMode = hipFilterModePoint;
-    texDesc.readMode = hipReadModeElementType;
-    texDesc.normalizedCoords = 0;
-
-    HIP_CHECK(hipCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr));
-
-    const std::size_t srcPitch = tileW * channels;
-    const std::size_t widthBytes = tileW * channels;
-    const std::size_t tilesPerRow = imageW / tileW;
-
-    for (std::size_t tileY = 0; tileY < imageH; tileY += tileH) {
-        for (std::size_t tileX = 0; tileX < imageW; tileX += tileW) {
-            const std::size_t tileIndex = (tileY / tileH) * tilesPerRow + (tileX / tileW);
-            const std::vector<std::uint8_t> tilePixels = makeTilePixels(tileW, tileH, tileIndex);
-
-            HIP_CHECK(hipMemcpy2DToArray(
-                array,
-                tileX * channels,
-                tileY,
-                tilePixels.data(),
-                srcPitch,
-                widthBytes,
-                tileH,
-                hipMemcpyHostToDevice));
-        }
-    }
-
-    renderTextureToPng(texObj, imageW, imageH, output_png);
-
-    HIP_CHECK(hipDestroyTextureObject(texObj));
-    HIP_CHECK(hipFreeArray(array));
+	uint32_t            physicalPageId = virtualIdToPhysicalId_[pageId];
+	DeviceSpan<uint8_t> virtualPage = page(pageId);
+	HIP_CHECK(hipMemUnmap(virtualPage.ptr, virtualPage.len));
+	virtualIdToPhysicalId_.at(pageId) = INVALID_PAGE;
+	physicalPages_.at(physicalPageId).virtualPageId = INVALID_PAGE;
+	freePhysicalPages_.push_back(physicalPageId);
 }
 
-static void test_texture_vmm(const Device& device, const std::filesystem::path& output_png)
+void test()
 {
-    if (!device.virtualMemoryManagementSupported) {
-        std::cerr << "test_texture_vmm skipped: virtual memory management is not supported on this device\n";
-        return;
-    }
+	namespace fs = std::filesystem;
+	const fs::path inputPath{ R"(C:\my_space\code\hip-vmm\build\debug\vs\src\hip-vmm\ref.png)" };
+	//const fs::path inputPath{ R"(C:\my_space\pictures\kakashi.png)" };
+	const fs::path outputPath{ "output.png" };
+	if (!fs::exists(inputPath))
+	{
+		std::cerr << "Texture not found: " << inputPath << '\n';
+		std::exit(1);
+	}
 
-    hipChannelFormatDesc channelDesc = hipCreateChannelDesc<uchar4>();
+	ImageSource imageSource{};
+	{
+		int      width = 0;
+		int      height = 0;
+		int      channels = 0;
+		stbi_uc* pixels = stbi_load(inputPath.string().c_str(), &width, &height, &channels, 4);
+		imageSource.data.resize(width * height * channels);
+		imageSource.width = static_cast<uint32_t>(width);
+		imageSource.height = static_cast<uint32_t>(height);
+		imageSource.channels = channels;
+		std::memcpy(imageSource.data.data(), pixels, imageSource.data.size());
+		stbi_image_free(pixels);
+	}
 
-    hipMemAllocationProp allocProp{};
-    allocProp.type = hipMemAllocationTypePinned;
-    allocProp.requestedHandleType = hipMemHandleTypeNone;
-    allocProp.location.type = hipMemLocationTypeDevice;
-    allocProp.location.id = device.deviceId;
+	constexpr uint32_t maxVirtualPages = 32 * 1024;
+	constexpr uint32_t maxPhysicalPages = 1024;
+	VmmPageSystem pageSystem(maxVirtualPages, maxPhysicalPages);
 
-    std::size_t granularity = 0;
-    HIP_CHECK(hipMemGetAllocationGranularity(
-        &granularity,
-        &allocProp,
-        hipMemAllocationGranularityMinimum));
+	uint32_t pageId = 0;
+	if (!pageSystem.mapped(pageId))
+		pageSystem.map(pageId);
 
-    const std::size_t pitchBytes = device.getAlignedTexturePitchBytes(imageW * sizeof(uchar4));
-    const std::size_t imageBytes = pitchBytes * imageH;
-    const std::size_t alignedBytes = alignUp(imageBytes, granularity);
+	DeviceSpan<uint8_t> page = pageSystem.page(pageId);
+	if (page.sizeInBytes() != imageSource.width * imageSource.height * imageSource.channels)
+	{
+		std::cerr << "The image should fit the whole page " << inputPath << '\n';
+		std::exit(1);
+	}
 
-    void* reservedPtr = nullptr;
-    HIP_CHECK(hipMemAddressReserve(&reservedPtr, alignedBytes, granularity, nullptr, 0));
+	std::vector<uint8_t> pageBuffer;
+	pageBuffer.resize(page.sizeInBytes());
+	HIP_CHECK(hipMemcpy(page.ptr, imageSource.data.data(), page.sizeInBytes(), hipMemcpyHostToDevice));
 
-    hipMemGenericAllocationHandle_t allocationHandle = nullptr;
-    HIP_CHECK(hipMemCreate(&allocationHandle, alignedBytes, &allocProp, 0));
-    HIP_CHECK(hipMemMap(reservedPtr, alignedBytes, 0, allocationHandle, 0));
-    hipMemAccessDesc accessDesc{};
-    accessDesc.location.type = hipMemLocationTypeDevice;
-    accessDesc.location.id = device.deviceId;
-    accessDesc.flags = hipMemAccessFlagsProtReadWrite;
-    HIP_CHECK(hipMemSetAccess(reservedPtr, alignedBytes, &accessDesc, 1));
+	{
+		// this code breaks the logic
+		// hipMalloc returns the same address as reserved virtual addresses
+		void* randomBuffer = nullptr;
+		HIP_CHECK(hipMalloc(&randomBuffer, 1024));
+		HIP_CHECK(hipMemset(randomBuffer, 0, 1024));
+		HIP_CHECK(hipFree(randomBuffer));
+	}
 
-    const std::size_t tilesPerRow = imageW / tileW;
+	std::vector<uint8_t> output;
+	output.resize(page.sizeInBytes());
+	HIP_CHECK(hipMemcpy(output.data(), page.ptr, page.sizeInBytes(), hipMemcpyDeviceToHost));
 
-    for (std::size_t tileY = 0; tileY < imageH; tileY += tileH) {
-        for (std::size_t tileX = 0; tileX < imageW; tileX += tileW) {
-            const std::size_t tileIndex = (tileY / tileH) * tilesPerRow + (tileX / tileW);
-            const std::vector<std::uint8_t> tilePixels = makeTilePixels(tileW, tileH, tileIndex);
-
-            HIP_CHECK(hipMemcpy2D(
-                static_cast<char*>(reservedPtr) + tileY * pitchBytes + tileX * sizeof(uchar4),
-                pitchBytes,
-                tilePixels.data(),
-                tileW * sizeof(uchar4),
-                tileW * sizeof(uchar4),
-                tileH,
-                hipMemcpyHostToDevice));
-        }
-    }
-
-    hipResourceDesc resDesc{};
-    std::memset(&resDesc, 0, sizeof(resDesc));
-    resDesc.resType = hipResourceTypePitch2D;
-    resDesc.res.pitch2D.devPtr = reservedPtr;
-    resDesc.res.pitch2D.desc = channelDesc;
-    resDesc.res.pitch2D.width = imageW;
-    resDesc.res.pitch2D.height = imageH;
-    resDesc.res.pitch2D.pitchInBytes = pitchBytes;
-
-    hipTextureDesc texDesc{};
-    std::memset(&texDesc, 0, sizeof(texDesc));
-    texDesc.addressMode[0] = hipAddressModeClamp;
-    texDesc.addressMode[1] = hipAddressModeClamp;
-    texDesc.filterMode = hipFilterModePoint;
-    texDesc.readMode = hipReadModeElementType;
-    texDesc.normalizedCoords = 0;
-
-    hipTextureObject_t texObj = nullptr;
-    HIP_CHECK(hipCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr));
-
-    renderTextureToPng(texObj, imageW, imageH, output_png);
-
-    HIP_CHECK(hipDestroyTextureObject(texObj));
-    HIP_CHECK(hipMemUnmap(reservedPtr, alignedBytes));
-    HIP_CHECK(hipMemRelease(allocationHandle));
-    HIP_CHECK(hipMemAddressFree(reservedPtr, alignedBytes));
-}
-
-static void test_texture_vmm_late_map(const Device& device, const std::filesystem::path& output_png)
-{
-    if (!device.virtualMemoryManagementSupported) {
-        std::cerr << "test_texture_vmm_late_map skipped: virtual memory management is not supported on this device\n";
-        return;
-    }
-
-    hipMemAllocationProp allocProp{};
-    allocProp.type = hipMemAllocationTypePinned;
-    allocProp.requestedHandleType = hipMemHandleTypeNone;
-    allocProp.location.type = hipMemLocationTypeDevice;
-    allocProp.location.id = device.deviceId;
-
-    std::size_t granularity = 0;
-    HIP_CHECK(hipMemGetAllocationGranularity(
-        &granularity,
-        &allocProp,
-        hipMemAllocationGranularityMinimum));
-
-    const std::size_t pitchBytes = device.getAlignedTexturePitchBytes(imageW * sizeof(uchar4));
-    const std::size_t imageBytes = pitchBytes * imageH;
-    const std::size_t alignedBytes = alignUp(imageBytes, granularity);
-
-    void* reservedPtr = nullptr;
-    HIP_CHECK(hipMemAddressReserve(&reservedPtr, alignedBytes, granularity, nullptr, 0));
-
-    hipChannelFormatDesc channelDesc = hipCreateChannelDesc<uchar4>();
-    hipResourceDesc resDesc{};
-    std::memset(&resDesc, 0, sizeof(resDesc));
-    resDesc.resType = hipResourceTypePitch2D;
-    resDesc.res.pitch2D.devPtr = reservedPtr;
-    resDesc.res.pitch2D.desc = channelDesc;
-    resDesc.res.pitch2D.width = imageW;
-    resDesc.res.pitch2D.height = imageH;
-    resDesc.res.pitch2D.pitchInBytes = pitchBytes;
-
-    hipTextureDesc texDesc{};
-    std::memset(&texDesc, 0, sizeof(texDesc));
-    texDesc.addressMode[0] = hipAddressModeClamp;
-    texDesc.addressMode[1] = hipAddressModeClamp;
-    texDesc.filterMode = hipFilterModePoint;
-    texDesc.readMode = hipReadModeElementType;
-    texDesc.normalizedCoords = 0;
-
-    hipTextureObject_t texObj = nullptr;
-    HIP_CHECK(hipCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr));
-
-    hipMemGenericAllocationHandle_t allocationHandle = nullptr;
-    HIP_CHECK(hipMemCreate(&allocationHandle, alignedBytes, &allocProp, 0));
-    HIP_CHECK(hipMemMap(reservedPtr, alignedBytes, 0, allocationHandle, 0));
-    hipMemAccessDesc accessDesc{};
-    accessDesc.location.type = hipMemLocationTypeDevice;
-    accessDesc.location.id = device.deviceId;
-    accessDesc.flags = hipMemAccessFlagsProtReadWrite;
-    HIP_CHECK(hipMemSetAccess(reservedPtr, alignedBytes, &accessDesc, 1));
-
-    const std::size_t tilesPerRow = imageW / tileW;
-
-    for (std::size_t tileY = 0; tileY < imageH; tileY += tileH) {
-        for (std::size_t tileX = 0; tileX < imageW; tileX += tileW) {
-            const std::size_t tileIndex = (tileY / tileH) * tilesPerRow + (tileX / tileW);
-            const std::vector<std::uint8_t> tilePixels = makeTilePixels(tileW, tileH, tileIndex);
-
-            HIP_CHECK(hipMemcpy2D(
-                static_cast<char*>(reservedPtr) + tileY * pitchBytes + tileX * sizeof(uchar4),
-                pitchBytes,
-                tilePixels.data(),
-                tileW * sizeof(uchar4),
-                tileW * sizeof(uchar4),
-                tileH,
-                hipMemcpyHostToDevice));
-        }
-    }
-
-    renderTextureToPng(texObj, imageW, imageH, output_png);
-
-    HIP_CHECK(hipDestroyTextureObject(texObj));
-    HIP_CHECK(hipMemUnmap(reservedPtr, alignedBytes));
-    HIP_CHECK(hipMemRelease(allocationHandle));
-    HIP_CHECK(hipMemAddressFree(reservedPtr, alignedBytes));
-}
-
-static void test_texture_vmm_late_map2(const Device& device, const std::filesystem::path& output_png)
-{
-    if (!device.virtualMemoryManagementSupported) {
-        std::cerr << "test_texture_vmm_late_map skipped: virtual memory management is not supported on this device\n";
-        return;
-    }
-
-    hipMemAllocationProp allocProp{};
-    allocProp.type = hipMemAllocationTypePinned;
-    allocProp.requestedHandleType = hipMemHandleTypeNone;
-    allocProp.location.type = hipMemLocationTypeDevice;
-    allocProp.location.id = device.deviceId;
-
-    std::size_t granularity = 0;
-    HIP_CHECK(hipMemGetAllocationGranularity(
-        &granularity,
-        &allocProp,
-        hipMemAllocationGranularityMinimum));
-
-    const std::size_t pitchBytes = device.getAlignedTexturePitchBytes(imageW * sizeof(uchar4));
-    const std::size_t imageBytes = pitchBytes * imageH;
-    const std::size_t alignedBytes = alignUp(imageBytes, granularity);
-
-    void* reservedPtr = nullptr;
-    HIP_CHECK(hipMemAddressReserve(&reservedPtr, alignedBytes, granularity, nullptr, 0));
-
-    hipMemGenericAllocationHandle_t _allocationHandle = nullptr;
-    HIP_CHECK(hipMemCreate(&_allocationHandle, alignedBytes, &allocProp, 0));
-    HIP_CHECK(hipMemMap(reservedPtr, alignedBytes, 0, _allocationHandle, 0));
-
-    hipChannelFormatDesc channelDesc = hipCreateChannelDesc<uchar4>();
-    hipResourceDesc resDesc{};
-    std::memset(&resDesc, 0, sizeof(resDesc));
-    resDesc.resType = hipResourceTypePitch2D;
-    resDesc.res.pitch2D.devPtr = reservedPtr;
-    resDesc.res.pitch2D.desc = channelDesc;
-    resDesc.res.pitch2D.width = imageW;
-    resDesc.res.pitch2D.height = imageH;
-    resDesc.res.pitch2D.pitchInBytes = pitchBytes;
-
-    hipTextureDesc texDesc{};
-    std::memset(&texDesc, 0, sizeof(texDesc));
-    texDesc.addressMode[0] = hipAddressModeClamp;
-    texDesc.addressMode[1] = hipAddressModeClamp;
-    texDesc.filterMode = hipFilterModePoint;
-    texDesc.readMode = hipReadModeElementType;
-    texDesc.normalizedCoords = 0;
-
-    hipTextureObject_t texObj = nullptr;
-    HIP_CHECK(hipCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr));
-
-    hipMemGenericAllocationHandle_t allocationHandle = nullptr;
-    HIP_CHECK(hipMemCreate(&allocationHandle, alignedBytes, &allocProp, 0));
-    HIP_CHECK(hipMemMap(reservedPtr, alignedBytes, 0, allocationHandle, 0));
-    hipMemAccessDesc accessDesc{};
-    accessDesc.location.type = hipMemLocationTypeDevice;
-    accessDesc.location.id = device.deviceId;
-    accessDesc.flags = hipMemAccessFlagsProtReadWrite;
-    HIP_CHECK(hipMemSetAccess(reservedPtr, alignedBytes, &accessDesc, 1));
-
-    const std::size_t tilesPerRow = imageW / tileW;
-
-    for (std::size_t tileY = 0; tileY < imageH; tileY += tileH) {
-        for (std::size_t tileX = 0; tileX < imageW; tileX += tileW) {
-            const std::size_t tileIndex = (tileY / tileH) * tilesPerRow + (tileX / tileW);
-            const std::vector<std::uint8_t> tilePixels = makeTilePixels(tileW, tileH, tileIndex);
-
-            HIP_CHECK(hipMemcpy2D(
-                static_cast<char*>(reservedPtr) + tileY * pitchBytes + tileX * sizeof(uchar4),
-                pitchBytes,
-                tilePixels.data(),
-                tileW * sizeof(uchar4),
-                tileW * sizeof(uchar4),
-                tileH,
-                hipMemcpyHostToDevice));
-        }
-    }
-
-    renderTextureToPng(texObj, imageW, imageH, output_png);
-
-    HIP_CHECK(hipDestroyTextureObject(texObj));
-    HIP_CHECK(hipMemUnmap(reservedPtr, alignedBytes));
-    HIP_CHECK(hipMemRelease(_allocationHandle));
-    HIP_CHECK(hipMemRelease(allocationHandle));
-    HIP_CHECK(hipMemAddressFree(reservedPtr, alignedBytes));
-}
-
-static void test_texture_vmm_late_map3(const Device& device, const std::filesystem::path& output_png)
-{
-    if (!device.virtualMemoryManagementSupported) {
-        std::cerr << "test_texture_vmm_late_map skipped: virtual memory management is not supported on this device\n";
-        return;
-    }
-
-    hipMemAllocationProp allocProp{};
-    allocProp.type = hipMemAllocationTypePinned;
-    allocProp.requestedHandleType = hipMemHandleTypeNone;
-    allocProp.location.type = hipMemLocationTypeDevice;
-    allocProp.location.id = device.deviceId;
-
-    std::size_t granularity = 0;
-    HIP_CHECK(hipMemGetAllocationGranularity(
-        &granularity,
-        &allocProp,
-        hipMemAllocationGranularityMinimum));
-
-    const std::size_t pitchBytes = device.getAlignedTexturePitchBytes(imageW * sizeof(uchar4));
-    const std::size_t imageBytes = pitchBytes * imageH;
-    const std::size_t alignedBytes = alignUp(imageBytes, granularity);
-
-    void* reservedPtr = nullptr;
-    HIP_CHECK(hipMemAddressReserve(&reservedPtr, alignedBytes, granularity, nullptr, 0));
-
-    hipMemGenericAllocationHandle_t _allocationHandle = nullptr;
-    HIP_CHECK(hipMemCreate(&_allocationHandle, alignedBytes, &allocProp, 0));
-    HIP_CHECK(hipMemMap(reservedPtr, alignedBytes, 0, _allocationHandle, 0));
-
-    hipChannelFormatDesc channelDesc = hipCreateChannelDesc<uchar4>();
-    hipResourceDesc resDesc{};
-    std::memset(&resDesc, 0, sizeof(resDesc));
-    resDesc.resType = hipResourceTypePitch2D;
-    resDesc.res.pitch2D.devPtr = reservedPtr;
-    resDesc.res.pitch2D.desc = channelDesc;
-    resDesc.res.pitch2D.width = imageW;
-    resDesc.res.pitch2D.height = imageH;
-    resDesc.res.pitch2D.pitchInBytes = pitchBytes;
-
-    hipTextureDesc texDesc{};
-    std::memset(&texDesc, 0, sizeof(texDesc));
-    texDesc.addressMode[0] = hipAddressModeClamp;
-    texDesc.addressMode[1] = hipAddressModeClamp;
-    texDesc.filterMode = hipFilterModePoint;
-    texDesc.readMode = hipReadModeElementType;
-    texDesc.normalizedCoords = 0;
-
-    hipTextureObject_t texObj = nullptr;
-    HIP_CHECK(hipCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr));
-
-    hipMemGenericAllocationHandle_t allocationHandle = nullptr;
-    HIP_CHECK(hipMemCreate(&allocationHandle, alignedBytes, &allocProp, 0));
-    HIP_CHECK(hipMemMap(reservedPtr, alignedBytes, 0, allocationHandle, 0));
-    hipMemAccessDesc accessDesc{};
-    accessDesc.location.type = hipMemLocationTypeDevice;
-    accessDesc.location.id = device.deviceId;
-    accessDesc.flags = hipMemAccessFlagsProtReadWrite;
-    HIP_CHECK(hipMemSetAccess(reservedPtr, alignedBytes, &accessDesc, 1));
-
-    const std::size_t tilesPerRow = imageW / tileW;
-
-    for (std::size_t tileY = 0; tileY < imageH; tileY += tileH) {
-        for (std::size_t tileX = 0; tileX < imageW; tileX += tileW) {
-            const std::size_t tileIndex = (tileY / tileH) * tilesPerRow + (tileX / tileW);
-            const std::vector<std::uint8_t> tilePixels = makeTilePixels(tileW, tileH, tileIndex);
-
-            HIP_CHECK(hipMemcpy2D(
-                static_cast<char*>(reservedPtr) + tileY * pitchBytes + tileX * sizeof(uchar4),
-                pitchBytes,
-                tilePixels.data(),
-                tileW * sizeof(uchar4),
-                tileW * sizeof(uchar4),
-                tileH,
-                hipMemcpyHostToDevice));
-        }
-    }
-
-    renderTextureToPng(texObj, imageW, imageH, output_png);
-
-    HIP_CHECK(hipDestroyTextureObject(texObj));
-    HIP_CHECK(hipMemUnmap(reservedPtr, alignedBytes));
-    HIP_CHECK(hipMemRelease(_allocationHandle));
-    HIP_CHECK(hipMemRelease(allocationHandle));
-    HIP_CHECK(hipMemAddressFree(reservedPtr, alignedBytes));
+	if (stbi_write_png(outputPath.string().c_str(), imageSource.width, imageSource.height, imageSource.channels, output.data(), (imageSource.width * imageSource.channels)) == 0)
+		throw std::runtime_error("Failed to save output PNG");
 }
 
 int main()
 {
-    Device device(0);
-    test_texture(std::filesystem::current_path() / "test1.png");
-    test_texture_vmm(device, std::filesystem::current_path() / "test2.png");
-    test_texture_vmm_late_map(device, std::filesystem::current_path() / "test3.png");
-    test_texture_vmm_late_map2(device, std::filesystem::current_path() / "test4.png");
-    test_texture_vmm_late_map3(device, std::filesystem::current_path() / "test5.png");
-    return 0;
+	test();
+	return 0;
 }
